@@ -1,0 +1,356 @@
+#!/bin/zsh
+# brew-userapp: move Homebrew casks from /Applications to ~/Applications.
+#
+# Made for a standard (non-admin) user. Only the delete of the old .app needs
+# an admin, and it uses the macOS admin dialog. All other steps run as you.
+
+emulate -R zsh
+setopt err_exit no_unset pipe_fail extended_glob
+
+readonly BREW=/opt/homebrew/bin/brew
+readonly OSASCRIPT=/usr/bin/osascript
+readonly SYSTEM_APPDIR=/Applications
+readonly USER_APPDIR=$HOME/Applications
+readonly BREW_TMP=${HOMEBREW_TEMP:-/private/tmp}
+# These apps refuse to run, or lose features, outside /Applications.
+readonly -a KEEP_IN_SYSTEM=(1password parallels)
+
+usage() {
+  cat <<EOF
+Usage: brew-userapp [-n] [-y] <cask>...
+       brew-userapp [-n] [-y] --all
+
+Move Homebrew casks from /Applications to $USER_APPDIR.
+Asks for admin credentials one time, to delete the old apps. App settings stay.
+
+  --all          Move every cask that is still in /Applications
+                 (except: ${(j:, :)KEEP_IN_SYSTEM}).
+  -n, --dry-run  Show the plan. Change nothing.
+  -y, --yes      Do not ask for confirmation.
+  -h, --help     Show this help.
+EOF
+}
+
+say()  { print -r -- "==> $*" }
+warn() { print -ru2 -- "Warning: $*" }
+die()  { print -ru2 -- "Error: $*"; exit 1 }
+
+re_escape() {
+  local meta='[][\\.^$*+?(){}|]'
+  print -r -- "${1//(#m)$~meta/\\$MATCH}"
+}
+
+# Print key $2 from the Info.plist of the app at $1.
+plist_value() {
+  /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null || true
+}
+
+# PIDs of the app's main executable. Helpers are ignored: quit stops only the app.
+running_pids() {
+  local exe
+  exe=$(plist_value "$1" CFBundleExecutable)
+  if [[ -n $exe ]]; then
+    pgrep -f -- "^$(re_escape "$1/Contents/MacOS/$exe")"'( |$)' || true
+  else
+    pgrep -f -- "^$(re_escape "$1/Contents/MacOS/")" || true
+  fi
+}
+
+# Quit the app at path $1. Return 1 if it still runs.
+quit_app() {
+  local app=$1 name=${${1:t}%.app} bid reply i
+  if [[ -z $(running_pids "$app") ]]; then
+    return 0
+  fi
+
+  say "Quitting $name"
+  bid=$(plist_value "$app" CFBundleIdentifier)
+  if [[ -n $bid ]]; then
+    "$OSASCRIPT" -e 'on run argv' -e 'tell application id (item 1 of argv) to quit' \
+      -e 'end run' "$bid" >/dev/null 2>&1 || true
+  fi
+  for i in {1..30}; do
+    if [[ -z $(running_pids "$app") ]]; then
+      return 0
+    fi
+    sleep 0.5
+  done
+
+  warn "$name is still running."
+  reply=s
+  # The prompt goes to stderr, so only the tty check is silenced.
+  if { : </dev/tty } 2>/dev/null; then
+    read -r "reply?Quit $name yourself, then press Enter (type s to skip it): " </dev/tty || reply=s
+  fi
+  [[ $reply != [sS]* && -z $(running_pids "$app") ]]
+}
+
+# Delete the given /Applications paths as root, through the macOS admin dialog.
+# The caller checks each path afterwards, so a partial failure only warns.
+remove_as_admin() {
+  local out
+  if out=$("$OSASCRIPT" - "$@" 2>&1 <<'APPLESCRIPT'
+on run argv
+	set cmd to "/bin/rm -rf --"
+	repeat with p in argv
+		set cmd to cmd & " " & quoted form of (p as text)
+	end repeat
+	do shell script cmd with prompt "brew-userapp wants to remove apps from /Applications, so that Homebrew can install them again in your user folder." with administrator privileges
+end run
+APPLESCRIPT
+  ); then
+    return 0
+  fi
+  if [[ $out == *'(-128)'* ]]; then
+    die "Admin dialog canceled. No apps were removed."
+  fi
+  warn "Admin removal failed: $out"
+  warn "If it says 'Operation not permitted', give your terminal access in" \
+    "System Settings > Privacy & Security > App Management."
+}
+
+main() {
+  local all=0 dry_run=0 yes=0
+  local -a requested
+  while (( $# )); do
+    case $1 in
+      --all) all=1 ;;
+      -n|--dry-run) dry_run=1 ;;
+      -y|--yes) yes=1 ;;
+      -h|--help) usage; exit 0 ;;
+      -*) usage >&2; die "Unknown option: $1" ;;
+      *) requested+=("$1") ;;
+    esac
+    shift
+  done
+  if (( all && $#requested )); then
+    die "Use --all or cask names, not both."
+  fi
+  if (( ! all && ! $#requested )); then
+    usage >&2
+    exit 1
+  fi
+  if (( EUID == 0 )); then
+    die "Run this as your standard user, not as root."
+  fi
+  if [[ ! -x $BREW ]]; then
+    die "Homebrew not found at $BREW."
+  fi
+
+  local json
+  if (( all )); then
+    json=$("$BREW" info --cask --installed --json=v2)
+  else
+    json=$("$BREW" info --cask --json=v2 "${requested[@]}") || die "Unknown cask name."
+  fi
+  # One TSV row per app artifact: token, full token, installed, is_pkg, app target.
+  local -a rows
+  rows=("${(@f)$(jq -r '
+    .casks[] | . as $c
+    | ($c.artifacts | any(type == "object" and (has("pkg") or has("installer")))) as $pkg
+    | ([$c.artifacts[] | select(type == "object" and has("app"))
+        | .target // ("/Applications/" + (.app[0] | tostring))]
+       | if length == 0 then [""] else . end)[]
+    | [$c.token, ($c.full_token // $c.token), ($c.installed != null), $pkg, .] | @tsv' <<<"$json")}")
+
+  local -A apps_of full_of skip_reason
+  local -a order
+  local row token full installed is_pkg target
+  for row in "${rows[@]}"; do
+    IFS=$'\t' read -r token full installed is_pkg target <<<"$row"
+    if (( ! ${+full_of[$token]} )); then
+      order+=("$token")
+      full_of[$token]=$full
+    fi
+    if (( ${+skip_reason[$token]} )); then
+      continue
+    elif [[ $installed != true ]]; then
+      skip_reason[$token]="not installed with Homebrew"
+    elif (( ${KEEP_IN_SYSTEM[(Ie)$token]} )); then
+      skip_reason[$token]="must stay in /Applications"
+    elif [[ $is_pkg == true ]]; then
+      skip_reason[$token]="installs with a .pkg, which needs an admin"
+    elif [[ -z $target ]]; then
+      skip_reason[$token]="has no .app"
+    elif [[ $target != $SYSTEM_APPDIR/[^/]##.app ]]; then
+      skip_reason[$token]="not in /Applications ($target)"
+    elif [[ -L $target || ( -e $target && ! -d $target ) ]]; then
+      skip_reason[$token]="$target is not a normal app bundle"
+    elif [[ -n ${__CFBundleIdentifier:-} && $(plist_value "$target" CFBundleIdentifier) == $__CFBundleIdentifier ]]; then
+      skip_reason[$token]="runs this terminal; run brew-userapp from a different terminal"
+    elif [[ -e $USER_APPDIR/${target:t} ]]; then
+      skip_reason[$token]="$USER_APPDIR/${target:t} already exists; remove it first"
+    else
+      apps_of[$token]+="${apps_of[$token]:+$'\n'}$target"
+    fi
+  done
+
+  local -a plan skipped
+  for token in "${order[@]}"; do
+    if (( ${+skip_reason[$token]} )); then
+      skipped+=("$token")
+    elif (( all )); then
+      # --all takes only casks with an app left to move.
+      for target in "${(@f)apps_of[$token]}"; do
+        if [[ -e $target ]]; then
+          plan+=("$token")
+          break
+        fi
+      done
+    else
+      plan+=("$token")
+    fi
+  done
+
+  # With --all, casks that are already moved or have no app are not news.
+  local -a shown
+  for token in "${skipped[@]}"; do
+    if (( all )) && [[ ${skip_reason[$token]} == ("has no .app"|"not in /Applications"*) ]]; then
+      continue
+    fi
+    shown+=("$token")
+  done
+  if (( $#shown )); then
+    print "Skipped:"
+    for token in "${shown[@]}"; do
+      printf '  %-24s %s\n' "$token" "${skip_reason[$token]}"
+    done
+  fi
+  if (( ! $#plan )); then
+    print "Nothing to move."
+    exit 0
+  fi
+
+  print "Move to $USER_APPDIR (app settings stay):"
+  local note
+  for token in "${plan[@]}"; do
+    for target in "${(@f)apps_of[$token]}"; do
+      note=""
+      if [[ ! -e $target ]]; then
+        note=" (already removed)"
+      fi
+      printf '  %-24s %s%s\n' "$token" "$target" "$note"
+    done
+  done
+  if (( dry_run )); then
+    exit 0
+  fi
+  if (( ! yes )); then
+    read -q "?Continue? [y/N] " </dev/tty || { print; die "Canceled. Nothing changed." }
+    print
+  fi
+
+  local caskroom
+  caskroom=$("$BREW" --caskroom) || true
+  if [[ -z $caskroom || ! -d $caskroom ]]; then
+    die "Cannot find the Homebrew Caskroom. Nothing changed."
+  fi
+
+  # Download first, so that a network failure removes nothing.
+  local -a fetched run_skipped
+  for token in "${plan[@]}"; do
+    say "Downloading $token"
+    if "$BREW" fetch --cask "${full_of[$token]}"; then
+      fetched+=("$token")
+    else
+      run_skipped+=("$token")
+      warn "Skipping $token because the download failed."
+    fi
+  done
+
+  local -a ready to_remove not_removed not_installed moved
+  local ok
+  for token in "${fetched[@]}"; do
+    ok=1
+    for target in "${(@f)apps_of[$token]}"; do
+      if [[ -e $target ]] && ! quit_app "$target"; then
+        ok=0
+        break
+      fi
+    done
+    if (( ! ok )); then
+      run_skipped+=("$token")
+      warn "Skipping $token because it is still running."
+      continue
+    fi
+    ready+=("$token")
+    for target in "${(@f)apps_of[$token]}"; do
+      if [[ -e $target ]]; then
+        to_remove+=("$target")
+      fi
+    done
+  done
+  if (( ! $#ready )); then
+    die "Nothing to move. No apps were removed."
+  fi
+
+  if (( $#to_remove )); then
+    say "Removing ${#to_remove} app(s) from /Applications (admin dialog)"
+    remove_as_admin "${to_remove[@]}"
+  fi
+
+  local left installed_ok
+  for token in "${ready[@]}"; do
+    left=0
+    for target in "${(@f)apps_of[$token]}"; do
+      if [[ -e $target ]]; then
+        left=1
+      fi
+    done
+    if (( left )); then
+      not_removed+=("$token")
+      warn "$token: the app is still in /Applications, so Homebrew was not changed."
+      continue
+    fi
+
+    # Brew tracks a cask only in its Caskroom folder. The tmp folders are
+    # leftovers from failed installs.
+    if ! rm -rf -- "$caskroom/$token" "$BREW_TMP"/cask-${(b)token}-[0-9](#c8)-[0-9]##-*(N/); then
+      not_installed+=("$token")
+      warn "$token: could not remove $caskroom/$token."
+      continue
+    fi
+
+    say "Installing $token"
+    installed_ok=0
+    if "$BREW" install --cask --appdir="$USER_APPDIR" "${full_of[$token]}"; then
+      installed_ok=1
+      for target in "${(@f)apps_of[$token]}"; do
+        if [[ ! -d $USER_APPDIR/${target:t} ]]; then
+          installed_ok=0
+        fi
+      done
+    fi
+    if (( installed_ok )); then
+      moved+=("$token")
+    else
+      not_installed+=("$token")
+      warn "$token: removed from /Applications, but the install failed."
+    fi
+  done
+
+  print
+  if (( $#moved )); then
+    print "Moved to $USER_APPDIR (${#moved}): ${(j:, :)moved}"
+    print "Apps that open at login: turn 'Open at Login' on again in each app."
+  fi
+  if (( $#run_skipped )); then
+    print "Not changed (${#run_skipped}): ${(j:, :)run_skipped}"
+    print "  To try again: brew-userapp ${run_skipped[*]}"
+  fi
+  if (( $#not_removed )); then
+    print "Not removed (${#not_removed}): ${(j:, :)not_removed}"
+    print "  To try again: brew-userapp ${not_removed[*]}"
+  fi
+  if (( $#not_installed )); then
+    local -a full_names
+    for token in "${not_installed[@]}"; do
+      full_names+=("${full_of[$token]}")
+    done
+    print "Removed but not installed (${#not_installed}): ${(j:, :)not_installed}"
+    print "  To finish: brew install --cask --appdir=\"$USER_APPDIR\" ${full_names[*]}"
+  fi
+  (( ! $#run_skipped && ! $#not_removed && ! $#not_installed ))
+}
+
+main "$@"
