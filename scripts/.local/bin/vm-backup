@@ -1,0 +1,171 @@
+#!/bin/zsh
+# vm-backup: upload Parallels VMs to Backblaze B2 (or any rclone remote).
+#
+# Mirrors each VM bundle (.pvm) to <dest>/<VM name>.pvm with `rclone sync`.
+# Files that did not change since the last run are skipped, so a VM you have
+# not booted since then uploads almost nothing. B2 keeps old versions of
+# changed files by default; set a lifecycle rule on the bucket to expire them.
+#
+# One-time setup:
+#   rclone config                      # new remote "b2", type b2, app key
+#   export VM_BACKUP_DEST=b2:<bucket>/parallels   # in your zshrc
+
+emulate -R zsh
+setopt err_exit no_unset pipe_fail
+
+readonly PRLCTL=${commands[prlctl]:-/usr/local/bin/prlctl}
+readonly RCLONE=${commands[rclone]:-/opt/homebrew/bin/rclone}
+readonly JQ=${commands[jq]:-/usr/bin/jq}
+readonly CAFFEINATE=/usr/bin/caffeinate
+
+usage() {
+  cat <<EOF
+Usage: vm-backup [-n] [-s] [-d <dest>] [<vm>...]
+
+Upload Parallels VMs to Backblaze B2. With no <vm>, upload every VM.
+A <vm> is a VM name or UUID (see: prlctl list -a).
+
+Stopped and suspended VMs upload as they are. A running or paused VM is
+skipped, because its disk changes during the upload. Pass --suspend to
+suspend running VMs for the upload and resume them afterward.
+
+  -d, --dest <remote:path>  Where to upload. Default: \$VM_BACKUP_DEST
+                            (now: ${VM_BACKUP_DEST:-not set}).
+  -s, --suspend             Suspend running VMs for the upload, then resume.
+  -n, --dry-run             Show what would upload. Change nothing.
+  -h, --help                Show this help.
+EOF
+}
+
+die()  { print -u2 -- "vm-backup: $*"; exit 1 }
+warn() { print -u2 -- "vm-backup: $*" }
+
+# --- Options -----------------------------------------------------------------
+
+zparseopts -D -E -F -- \
+  h=o_help -help=o_help \
+  n=o_dry -dry-run=o_dry \
+  s=o_suspend -suspend=o_suspend \
+  d:=o_dest -dest:=o_dest ||
+  { usage >&2; exit 2 }
+[[ ${1-} == -- ]] && shift
+
+(( $#o_help )) && { usage; exit 0 }
+integer dry_run=$#o_dry suspend=$#o_suspend
+if (( $#o_dest )); then dest=${o_dest[-1]#=}; else dest=${VM_BACKUP_DEST:-}; fi
+dest=${dest%/}
+
+[[ -n $dest ]] || die "no destination. Pass -d b2:<bucket>/<path> or set VM_BACKUP_DEST."
+for tool in $PRLCTL $RCLONE $JQ; do
+  [[ -x $tool ]] || die "missing $tool"
+done
+
+# A local path has no "remote:" prefix. Otherwise, check the remote exists and
+# the credentials work before a multi-hour upload starts.
+if [[ $dest =~ '^[^/:]+:' ]]; then
+  remote=${dest%%:*}
+  $RCLONE listremotes | grep -qxF -- "$remote:" ||
+    die "rclone has no remote named '$remote'. Run: rclone config"
+  $RCLONE lsd "$remote:" >/dev/null ||
+    die "cannot reach '$remote:'. Check the B2 application key."
+fi
+
+# --- Pick VMs ----------------------------------------------------------------
+
+vms_json=$($PRLCTL list -a -j)
+typeset -a uuids
+if (( $# )); then
+  for want in "$@"; do
+    uuid=$($JQ -r --arg w "${${want#\{}%\}}" \
+      '.[] | select(.name == $w or .uuid == $w) | .uuid' <<<$vms_json)
+    [[ -n $uuid ]] || die "no VM '$want'. VMs: ${(j:, :)${(f)"$($JQ -r '.[].name' <<<$vms_json)"}}"
+    uuids+=(${(f)uuid})
+  done
+else
+  uuids=(${(f)"$($JQ -r '.[].uuid' <<<$vms_json)"})
+fi
+(( $#uuids )) || die "Parallels has no VMs."
+
+# --- Resume a VM we suspended, even on Ctrl-C or an error ---------------------
+
+pending_resume=
+resume_pending() {
+  [[ -n $pending_resume ]] || return 0
+  print "Resuming $pending_resume..."
+  $PRLCTL resume "$pending_resume" >/dev/null || warn "could not resume VM $pending_resume"
+  pending_resume=
+}
+trap resume_pending EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# --- Upload ------------------------------------------------------------------
+
+vm_field() { $JQ -r ".[0][\"$2\"]" <<<"$($PRLCTL list -i -j "$1")" }
+
+# Upload one VM. Returns non-zero if it was skipped or the upload failed.
+backup_vm() {
+  local uuid=$1 name state home target
+  name=$(vm_field $uuid Name)
+  state=$(vm_field $uuid State)
+  home=$(vm_field $uuid Home); home=${home%/}
+  target="$dest/$name.pvm"
+
+  case $state in
+    stopped|suspended) ;;
+    running)
+      if (( ! suspend )); then
+        warn "skipped '$name': it is running. Shut it down, or pass --suspend."
+        return 1
+      fi
+      if (( dry_run )); then
+        print "Would suspend '$name'."
+      else
+        print "Suspending '$name'..."
+        $PRLCTL suspend "$uuid" >/dev/null || { warn "could not suspend '$name'"; return 1 }
+        pending_resume=$uuid
+        state=suspended
+      fi
+      ;;
+    *)
+      warn "skipped '$name': it is $state. Stop or suspend it first."
+      return 1
+      ;;
+  esac
+
+  print "\n==> '$name' ($state, $(du -sh "$home" | cut -f1)) -> $target"
+
+  local -a args=(
+    sync "$home" "$target"
+    --exclude '*.lck' --exclude '.DS_Store'
+    --fast-list            # fewer B2 list calls (Class C transactions)
+  )
+  (( dry_run )) && args+=(--dry-run)
+  if [[ -t 1 ]]; then args+=(--progress); else args+=(-v --stats 5m --stats-one-line); fi
+
+  local -i rc=0
+  # caffeinate -i: keep the Mac awake for the whole upload.
+  $CAFFEINATE -i $RCLONE "${args[@]}" || rc=$?
+
+  # If someone booted the VM during the upload, the copy may be torn.
+  local now; now=$(vm_field $uuid State)
+  if [[ $now != $state ]]; then
+    warn "'$name' changed from $state to $now during the upload. Run vm-backup again when it is stopped."
+    rc=1
+  fi
+
+  resume_pending
+  (( rc == 0 )) || { warn "upload of '$name' failed (rclone exit $rc)"; return 1 }
+  print "Done: '$name'."
+}
+
+typeset -a failed
+for uuid in $uuids; do
+  backup_vm $uuid || failed+=("$(vm_field $uuid Name)")
+done
+
+if (( $#failed )); then
+  warn "not backed up: ${(j:, :)failed}"
+  exit 1
+fi
+(( dry_run )) && print "\nDry run. Nothing uploaded." || print "\nAll VMs backed up to $dest."
