@@ -1,0 +1,11 @@
+[settings]
+experimental = true
+idiomatic_version_file_enable_tools = ["python"]
+
+[tools]
+dotnet = "11"
+go = "1.27"
+node = "26"
+ruby = "4.0"
+python = "3.14"
+"npm:@google/gemini-cli" = "latest"

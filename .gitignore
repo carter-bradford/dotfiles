@@ -1,3 +1,4 @@
 .DS_Store
 .dmux/
 karabiner/.config/karabiner/automatic_backups/
+mise/.config/mise/config.local.toml
