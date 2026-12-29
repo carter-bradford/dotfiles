@@ -1,0 +1,8 @@
+
+[profiles]
+
+[profiles.default]
+theme = "catppuccin"
+
+[profiles.default.workspaceBar]
+position = "bottom"

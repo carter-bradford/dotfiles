@@ -2,3 +2,7 @@
 .dmux/
 karabiner/.config/karabiner/automatic_backups/
 mise/.config/mise/config.local.toml
+omniwm/.config/omniwm/omniwm-config.d.luau
+omniwm/.config/omniwm/settings.toml
+omniwm/.config/omniwm/.backups/
+omniwm/.config/omniwm/.install-*
