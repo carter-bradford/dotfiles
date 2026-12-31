@@ -128,7 +128,7 @@ local settings: OmniWMSettings = {
         width = 5,
         inactiveWindowDimming = {
             enabled = true,
-            strength = 0.4,
+            strength = 0.05,
         },
     },
     clipboard = {
